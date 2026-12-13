@@ -2,9 +2,84 @@
 
 [![CI](https://github.com/pavanmummasani/de-fomc-media-stocks-databricks/actions/workflows/ci.yml/badge.svg)](https://github.com/pavanmummasani/de-fomc-media-stocks-databricks/actions/workflows/ci.yml)
 
-Databricks project generated from `de-databricks-template`: a Declarative
-Automation Bundle with one job and one Lakeflow pipeline, deployed to
-serverless compute.
+How did entertainment stocks perform around Federal Reserve rate decisions
+from 2020 to today? This repo turns raw prices and interest rates into clean
+tables for that question, with a Lakeflow pipeline on Databricks serverless
+compute.
+
+```mermaid
+flowchart LR
+    subgraph Raw [Raw, loaded by de-fomc-media-stocks-dagster]
+        tiingo[(dev_raw_tiingo.daily_prices)]
+        fred[(dev_raw_fred.observations)]
+    end
+    subgraph Silver
+        tiingo --> silver_prices
+        fred --> silver_rates
+    end
+    subgraph Gold
+        silver_prices --> dim_date
+        silver_prices --> fct_daily_price
+        dim_security --> fct_daily_price
+        dim_date --> fct_daily_price
+        dim_date --> fct_daily_rates
+        silver_rates --> fct_daily_rates
+    end
+```
+
+| Table | One row per | Notes |
+| ----- | ----------- | ----- |
+| `silver_prices` | ticker and trading day | Prices as traded, not adjusted |
+| `silver_rates` | series and day | Empty FRED rows (holidays) removed |
+| `dim_security` | security and symbol | Symbol history, such as PSKY to SKYD |
+| `dim_date` | calendar day | Flag for trading days, and the trading day before |
+| `fct_daily_price` | security and trading day | `daily_return` includes splits and dividends |
+| `fct_daily_rates` | calendar day | Daily rates carry over weekends and holidays |
+
+The tables are materialized views, so a correction in the raw data reaches
+gold on the next run. These problems fail the run, and the tables that depend
+on the bad data keep their last good version:
+
+- a ticker or rate series with no rows, or an unknown ticker
+- a price from before a security was listed or after it was delisted
+- a closing price of zero or less, or an invalid split or dividend value
+- a day with prices for other tickers but not for SPY, which marks trading days
+- a split and a dividend on the same day: Tiingo does not say whether such a
+  dividend is per old or new share, so check it by hand first
+
+These problems only give a warning in the pipeline:
+
+- a missing day between two prices of one ticker; the next `daily_return` is
+  empty
+- a daily rate older than seven days; the rate is empty
+- a high price below the low price; the row is kept as it is
+
+Join `fct_daily_price` to `dim_security` on `security_id` and `is_current`.
+Joining on `security_id` alone counts renamed securities twice:
+
+```sql
+SELECT s.company, p.date, p.close, p.daily_return
+FROM fct_daily_price AS p
+JOIN dim_security AS s
+  ON p.security_id = s.security_id AND s.is_current
+```
+
+Know these limits when you use the tables:
+
+- Monthly values (`fed_funds_monthly`, `cpi`, `cpi_yoy`) are stored under
+  their own month. They were published weeks later, so do not treat them as
+  known on that day.
+- `cpi` is empty for October 2025, which FRED does not have, and for months
+  not published yet. `cpi_yoy` is also empty for 2020, because the history
+  starts that year, and for October 2026, which has no month to compare with.
+- Daily rates repeat the last published value for up to seven days. The newest days can still show
+  the previous rate until FRED publishes; the next run corrects them.
+- A ticker that stops updating gives no warning here. The Dagster check
+  `prices_are_current` covers that.
+- A day missing for every ticker looks like a market holiday, so the next
+  `daily_return` covers two trading days.
+- `daily_return` leaves out distributions that Tiingo does not report as a
+  dividend, such as the Skydance warrants of October 2026.
 
 ## Setup
 
@@ -18,7 +93,6 @@ git init                      # if not already a git repo
 uv lock                       # first time only, then commit uv.lock
 uv sync                       # create .venv with dev tools and Databricks Connect
 uv run pre-commit install     # run fast checks on every commit
-cp .env.example .env          # then fill in values
 databricks auth login --host <workspace URL> --profile DEFAULT
 git add -A                    # hooks only check files git tracks
 uv run poe check
@@ -26,7 +100,7 @@ uv run poe check
 
 `databricks auth login` opens a browser and saves an OAuth profile in
 `~/.databrickscfg`. The CLI, Databricks Connect and the tests all use the
-`DEFAULT` profile; no token goes in `.env`. To use another profile name,
+`DEFAULT` profile. To use another profile name,
 set `DATABRICKS_CONFIG_PROFILE` in your shell.
 
 The workspace URL is not stored in this repo. `databricks bundle` commands
@@ -41,8 +115,8 @@ see which one before you deploy.
 | CI       | `spark`          | Local PySpark on Java 17               |
 
 Tests use the `spark` fixture in `tests/conftest.py`, which picks the
-backend. Without a Databricks login, Spark tests are skipped locally; CI
-still runs them. To run them locally on the JVM instead (needs Java 17):
+backend. Without a Databricks login, Spark tests are skipped locally and
+`poe test` fails on coverage; CI still runs them. To run them locally on the JVM instead (needs Java 17):
 
 ```bash
 uv sync --no-default-groups --group dev --group spark
@@ -57,8 +131,9 @@ databricks bundle deploy               # dev target: [dev <you>] copies, persona
 databricks bundle run de_fomc_media_stocks_databricks_job
 ```
 
-Deploy the `prod` target from CI with a service principal, not from a
-laptop.
+Dagster must have loaded the raw tables first. Run the job by hand after
+each load; Dagster will start it once that is built. Only `dev` is in use: `prod`
+reads `prod_raw_*` tables, which do not exist yet.
 
 ## Repository setup (once, on GitHub)
 
@@ -87,19 +162,16 @@ Under **Settings**:
 ## Layout
 
 ```text
-databricks.yml                bundle: artifacts, variables, dev and prod targets
+databricks.yml                bundle: variables, dev and prod targets
 resources/
-  de_fomc_media_stocks_databricks.job.yml          job: wheel task, then pipeline refresh
+  de_fomc_media_stocks_databricks.job.yml          job: pipeline refresh, no schedule
   de_fomc_media_stocks_databricks_etl.pipeline.yml Lakeflow pipeline (serverless)
-  de_fomc_media_stocks_databricks.schema.yml       schema the job and pipeline write to
+  de_fomc_media_stocks_databricks.schema.yml       schema the pipeline writes to
 src/de_fomc_media_stocks_databricks/
-  config.py          typed settings from env vars and .env
-  errors.py          ProjectError base class and subclasses
-  logging_setup.py   configure_logging() for entry points
-  main.py            job entry point
-  transforms.py      pure DataFrame functions, shared by job and pipeline
+  securities.py      reference data: securities and their symbols
+  transforms.py      pure DataFrame functions with the logic
 src/de_fomc_media_stocks_databricks_etl/transformations/
-                     pipeline tables (thin wrappers over transforms.py)
+  silver.py, gold.py pipeline tables (thin wrappers over transforms.py)
 tests/               pytest; `spark` fixture in conftest.py
 docs/decisions/      decision records (NNNN-title.md)
 ```
@@ -116,7 +188,7 @@ docs/decisions/      decision records (NNNN-title.md)
 | Types                 | mypy strict                                | pre-commit and CI               |
 | Tests                 | pytest, coverage at least 80%, Spark in CI | CI                              |
 | Docs and prose        | Markdown structure, no buzzwords or filler | pymarkdown and Vale             |
-| Secrets               | `.env` and CLI profiles only, never in code | detect-secrets (commit), TruffleHog (CI), GitHub push protection |
+| Secrets               | CLI login profiles only, never in code | detect-secrets (commit), TruffleHog (CI), GitHub push protection |
 | Workflow security     | zizmor audit of GitHub Actions             | pre-commit and CI               |
 | Dependency updates    | Dependabot, weekly, 7-day cooldown         | GitHub                          |
 | Decisions             | Decision records in `docs/decisions/`      | Review                          |

@@ -1,5 +1,1 @@
-"""Project package, built into the wheel that jobs and pipelines install.
-
-Import from submodules (``.config``, ``.transforms``, ...) so importing the
-package stays cheap.
-"""
+"""Logic and reference data for the pipeline, kept here so tests can reach it."""
