@@ -1,0 +1,89 @@
+name: CI
+
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # Cancel superseded pull request runs only; every main commit gets a result.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  FORCE_COLOR: 3
+  # Not covered by Dependabot; bump by hand, together with the bundle schema
+  # URL in .pre-commit-config.yaml.
+  DATABRICKS_CLI_VERSION: "1.28.0"
+
+jobs:
+  checks:
+    name: Lint, types, tests, repo-review
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      # Keep the local-Spark environment from the install step; a plain
+      # `uv run` would switch back to the default (Connect) groups.
+      UV_NO_SYNC: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # Local PySpark runs on the JVM.
+      - uses: actions/setup-java@v6.3.0
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      # uv reads .python-version and installs that Python.
+      - uses: astral-sh/setup-uv@v10.4.2
+
+      - uses: actions/cache@v6
+        with:
+          path: ~/.cache/pre-commit
+          key: pre-commit-${{ hashFiles('.pre-commit-config.yaml', '.python-version') }}
+          # A hook bump reuses the cached environments of unchanged hooks.
+          restore-keys: pre-commit-
+
+      # CI has no workspace, so Spark runs locally instead of through Connect.
+      - name: Install locked dependencies (local Spark)
+        run: uv sync --locked --no-default-groups --group dev --group spark
+
+      # Same task list as local runs; see [tool.poe.tasks] in pyproject.toml.
+      - name: Lint, types, tests, repo-review
+        run: uv run poe check
+
+  bundle-validate:
+    name: Bundle validate (needs DATABRICKS_TOKEN)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: databricks/setup-cli@v1.28.0
+        with:
+          version: ${{ env.DATABRICKS_CLI_VERSION }}
+
+      # databricks.yml has no workspace host. Without both secrets this job
+      # passes with a notice; the offline schema check still runs in `checks`.
+      - name: Validate dev and prod targets
+        env:
+          # Only this step sees the secrets, not third-party actions above.
+          DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
+          DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
+        run: |
+          if [ -z "${DATABRICKS_HOST}" ] || [ -z "${DATABRICKS_TOKEN}" ]; then
+            echo "::notice::DATABRICKS_HOST or DATABRICKS_TOKEN secret not set; skipping bundle validate."
+            exit 0
+          fi
+          databricks bundle validate --target dev
+          databricks bundle validate --target prod

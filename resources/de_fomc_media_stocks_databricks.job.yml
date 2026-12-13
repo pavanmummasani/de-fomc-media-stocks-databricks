@@ -1,0 +1,37 @@
+# The main job for de-fomc-media-stocks-databricks: run the Python entry point, then refresh the pipeline.
+resources:
+  jobs:
+    de_fomc_media_stocks_databricks_job:
+      name: de_fomc_media_stocks_databricks_job
+
+      trigger:
+        # Run this job every day, exactly one day from the last run; see https://docs.databricks.com/api/workspace/jobs/create#trigger
+        periodic:
+          interval: 1
+          unit: DAYS
+
+      tasks:
+        - task_key: python_wheel_task
+          python_wheel_task:
+            package_name: de_fomc_media_stocks_databricks
+            entry_point: main
+            parameters:
+              - "--catalog"
+              - "${resources.schemas.de_fomc_media_stocks_databricks_schema.catalog_name}"
+              - "--schema"
+              - "${resources.schemas.de_fomc_media_stocks_databricks_schema.name}"
+          environment_key: default
+
+        - task_key: refresh_pipeline
+          depends_on:
+            - task_key: python_wheel_task
+          pipeline_task:
+            pipeline_id: ${resources.pipelines.de_fomc_media_stocks_databricks_etl.id}
+
+      environments:
+        - environment_key: default
+          spec:
+            environment_version: "5"
+            dependencies:
+              # The wheel built from this project; see artifacts in databricks.yml.
+              - ../dist/*.whl

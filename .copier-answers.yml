@@ -1,0 +1,7 @@
+# Changes here will be overwritten by Copier; NEVER EDIT MANUALLY
+_commit: v0.1.5
+_src_path: gh:pavanmummasani/de-databricks-template
+default_catalog: workspace
+github_owner: pavanmummasani
+package_name: de_fomc_media_stocks_databricks
+project_name: de-fomc-media-stocks-databricks

@@ -1,0 +1,22 @@
+# The main Lakeflow (Spark Declarative) pipeline for de-fomc-media-stocks-databricks.
+resources:
+  pipelines:
+    de_fomc_media_stocks_databricks_etl:
+      # Pipeline names must be unique in a workspace.
+      name: de_fomc_media_stocks_databricks_etl
+      # Referencing the schema resource makes the bundle create it first.
+      catalog: ${resources.schemas.de_fomc_media_stocks_databricks_schema.catalog_name}
+      schema: ${resources.schemas.de_fomc_media_stocks_databricks_schema.name}
+      serverless: true
+      root_path: "../src/de_fomc_media_stocks_databricks_etl"
+
+      libraries:
+        - glob:
+            include: ../src/de_fomc_media_stocks_databricks_etl/transformations/**
+
+      environment:
+        dependencies:
+          # Install this project (and its pyproject.toml dependencies) as an
+          # editable package, so transformations can import de_fomc_media_stocks_databricks.
+          # An absolute path works around https://github.com/databricks/cli/issues/3674.
+          - --editable ${workspace.file_path}

@@ -1,0 +1,8 @@
+# The schema that the job and pipeline of de-fomc-media-stocks-databricks write to. The
+# bundle creates it on deploy, and `bundle destroy` drops it with its tables.
+resources:
+  schemas:
+    de_fomc_media_stocks_databricks_schema:
+      catalog_name: ${var.catalog}
+      name: ${var.schema}
+      comment: Tables for de-fomc-media-stocks-databricks.
