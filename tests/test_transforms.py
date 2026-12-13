@@ -174,6 +174,27 @@ def test_daily_return_is_null_after_a_missing_day(spark: SparkSession) -> None:
     assert disney[2].daily_return == pytest.approx(0.1)
 
 
+def test_second_price_for_a_day_is_marked(spark: SparkSession) -> None:
+    monday, tuesday = date(2026, 3, 2), date(2026, 3, 3)
+
+    rows = _daily_prices(
+        spark,
+        [
+            ("DIS", monday, 100.0, 0.0, 1.0),
+            ("DIS", tuesday, 110.0, 0.0, 1.0),
+            ("DIS", tuesday, 110.0, 0.0, 1.0),
+        ],
+    ).collect()
+
+    # Null fails the pipeline's data check.
+    flags = [(row.date, row.follows_missing_day) for row in rows]
+    assert sorted(flags, key=str) == [
+        (monday, False),
+        (tuesday, False),
+        (tuesday, None),
+    ]
+
+
 def test_daily_return_never_crosses_securities(spark: SparkSession) -> None:
     returns = _returns(
         spark,

@@ -24,6 +24,11 @@ flowchart LR
         dim_date --> fct_daily_price
         dim_date --> fct_daily_rates
         silver_rates --> fct_daily_rates
+        dim_date --> dim_fomc_decision
+        dim_fomc_decision --> fct_fomc_event_window
+        dim_security --> fct_fomc_event_window
+        dim_date --> fct_fomc_event_window
+        fct_daily_price --> fct_fomc_event_window
     end
 ```
 
@@ -35,6 +40,8 @@ flowchart LR
 | `dim_date` | calendar day | Flag for trading days, and the trading day before |
 | `fct_daily_price` | security and trading day | `daily_return` includes splits and dividends |
 | `fct_daily_rates` | calendar day | Daily rates carry over weekends and holidays |
+| `dim_fomc_decision` | FOMC rate decision | Target range and change, including decisions to hold |
+| `fct_fomc_event_window` | security and decision | Returns for the 5 trading days before, the decision day, and the 5 after |
 
 The tables are materialized views, so a correction in the raw data reaches
 gold on the next run. These problems fail the run, and the tables that depend
@@ -42,10 +49,12 @@ on the bad data keep their last good version:
 
 - a ticker or rate series with no rows, or an unknown ticker
 - a price from before a security was listed or after it was delisted
+- two prices for one ticker on the same day
 - a closing price of zero or less, or an invalid split or dividend value
 - a day with prices for other tickers but not for SPY, which marks trading days
 - a split and a dividend on the same day: Tiingo does not say whether such a
   dividend is per old or new share, so check it by hand first
+- an FOMC decision day without prices, when later days have them
 
 These problems only give a warning in the pipeline:
 
@@ -53,6 +62,9 @@ These problems only give a warning in the pipeline:
   empty
 - a daily rate older than seven days; the rate is empty
 - a high price below the low price; the row is kept as it is
+- prices that reach the next FOMC decision date: add the new decision to
+  `fomc.py` and move `NEXT_DECISION_DATE`
+- a security without a return on a decision day
 
 Join `fct_daily_price` to `dim_security` on `security_id` and `is_current`.
 Joining on `security_id` alone counts renamed securities twice:
@@ -62,6 +74,19 @@ SELECT s.company, p.date, p.close, p.daily_return
 FROM fct_daily_price AS p
 JOIN dim_security AS s
   ON p.security_id = s.security_id AND s.is_current
+```
+
+The same join works for `fct_fomc_event_window`. Average move on the decision
+day, compared with SPY:
+
+```sql
+SELECT s.company, d.action, count(w.return_decision_day) AS decisions,
+       avg(w.return_decision_day) AS avg_return,
+       avg(w.return_decision_day_minus_spy) AS avg_minus_spy
+FROM fct_fomc_event_window AS w
+JOIN dim_fomc_decision AS d ON w.decision_date = d.decision_date
+JOIN dim_security AS s ON w.security_id = s.security_id AND s.is_current
+GROUP BY s.company, d.action
 ```
 
 Know these limits when you use the tables:
@@ -77,9 +102,16 @@ Know these limits when you use the tables:
 - A ticker that stops updating gives no warning here. The Dagster check
   `prices_are_current` covers that.
 - A day missing for every ticker looks like a market holiday, so the next
-  `daily_return` covers two trading days.
+  `daily_return` covers two trading days. An FOMC window then reaches one day
+  further and still looks complete.
 - `daily_return` leaves out distributions that Tiingo does not report as a
   dividend, such as the Skydance warrants of October 2026.
+- A return in `fct_fomc_event_window` is empty when any of its days is
+  missing. The `days_...` columns show how many there are. The newest
+  decision has no `return_after` until five trading days have passed.
+- The windows of March 3 and March 15, 2020 share two trading days.
+- The table shows what prices did around a decision, not what the decision
+  caused. Earnings and other news fall in the same days.
 
 ## Setup
 
@@ -169,6 +201,7 @@ resources/
   de_fomc_media_stocks_databricks.schema.yml       schema the pipeline writes to
 src/de_fomc_media_stocks_databricks/
   securities.py      reference data: securities and their symbols
+  fomc.py            reference data: FOMC decisions and target ranges
   transforms.py      pure DataFrame functions with the logic
 src/de_fomc_media_stocks_databricks_etl/transformations/
   silver.py, gold.py pipeline tables (thin wrappers over transforms.py)

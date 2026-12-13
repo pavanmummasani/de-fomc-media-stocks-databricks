@@ -10,7 +10,7 @@ description = "Lakeflow pipeline: media stocks and interest rates around FOMC de
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
-# Serverless environment 5, Databricks Connect 16.4 and DBR 16/17 all use 3.12.
+# Serverless environment 5, Databricks Connect 19.4 and DBR 16/17 all use 3.12.
 requires-python = ">=3.12,<3.13"
 # None: the pipeline imports src/ directly, and serverless compute has Spark.
 dependencies = []
@@ -188,6 +188,6 @@ plugins.md024.siblings_only = true
 # PC170: rST lint hooks; this project has no .rst files.
 # PC180: prettier needs Node.js; ruff-format formats markdown code blocks.
 # PC901-PC903: pre-commit.ci settings; hooks run in this repo's own CI.
-# PP004: requires-python is capped at <3.13 on purpose: databricks-connect 16.4
+# PP004: requires-python is capped at <3.13 on purpose: databricks-connect 19.4
 #        needs Python 3.12 exactly, and uv must lock for every allowed version.
 ignore = ["PC140", "PC170", "PC180", "PC901", "PC902", "PC903", "PP004"]
