@@ -23,7 +23,7 @@ updates:
         patterns:
           - "*"
 
-  # uv.lock. databricks-connect stays inside 16.4 (pyproject.toml range).
+  # uv.lock. Run the dev job before merging databricks-connect or pyspark updates.
   - package-ecosystem: "uv"
     directory: "/"
     schedule:

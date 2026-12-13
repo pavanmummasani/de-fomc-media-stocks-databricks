@@ -5,15 +5,20 @@ so tests can run them on small in-memory DataFrames.
 """
 
 from collections.abc import Sequence
+from datetime import date
 
-from pyspark.sql import DataFrame, SparkSession, Window
+from pyspark.sql import Column, DataFrame, SparkSession, Window, WindowSpec
 from pyspark.sql import functions as F
 
+from .fomc import FomcDecision
 from .securities import Security
 
 SECURITY_SCHEMA = (
     "security_id STRING, ticker STRING, company STRING, is_benchmark BOOLEAN, "
     "valid_from DATE, valid_to DATE, change_reason STRING"
+)
+FOMC_SCHEMA = (
+    "decision_date DATE, target_low DOUBLE, target_high DOUBLE, is_scheduled BOOLEAN"
 )
 # Trades on every market day, so its prices mark the trading days.
 MARKET_TICKER = "SPY"
@@ -21,6 +26,8 @@ FRED_SERIES = ("DFF", "DGS10", "FEDFUNDS", "CPIAUCSL")
 # Longer than any market closure since 2020 (four days).
 MAX_DAYS_CARRIED = 7
 MAX_DAYS_CLOSED = 10
+# Trading days on each side of an FOMC decision.
+EVENT_WINDOW_DAYS = 5
 
 
 def clean_prices(raw: DataFrame, securities: DataFrame) -> DataFrame:
@@ -119,7 +126,8 @@ def daily_prices(
     fails the pipeline's data check instead of dropping rows.
 
     After a missing day the return is null and ``follows_missing_day`` is true:
-    the move since the last price covers more than one trading day.
+    the move since the last price covers more than one trading day. A second price
+    for the same day gets a null ``follows_missing_day``, which fails the data check.
     """
     first_day = F.min("valid_from").over(Window.partitionBy("security_id"))
     current = (
@@ -136,8 +144,10 @@ def daily_prices(
         F.col("last_day").isNull() | (F.col("date") <= F.col("last_day"))
     )
     by_day = Window.partitionBy("security_id").orderBy("date")
-    follows_missing_day = F.coalesce(
-        F.lag("date").over(by_day) < F.col("previous_trading_day"), F.lit(False)
+    last_price_day = F.lag("date").over(by_day)
+    follows_missing_day = F.when(
+        last_price_day.isNull() | (last_price_day < F.col("date")),
+        F.coalesce(last_price_day < F.col("previous_trading_day"), F.lit(False)),
     )
     # Prices are unadjusted: put the split and the dividend back. The data check
     # on silver_prices rejects days that have both.
@@ -206,5 +216,132 @@ def daily_rates(dates: DataFrame, rates: DataFrame) -> DataFrame:
             "treasury_10y",
             "cpi",
             ((F.col("cpi") / F.col("cpi_year_ago") - 1) * 100).alias("cpi_yoy"),
+        )
+    )
+
+
+def _all_rows_by(column: str) -> WindowSpec:
+    """Order the whole table, named as one partition so Spark does not warn."""
+    return Window.partitionBy(F.lit(1)).orderBy(column)
+
+
+def fomc_decision_dimension(
+    spark: SparkSession,
+    rows: Sequence[FomcDecision],
+    target_high_before: float,
+    dates: DataFrame,
+) -> DataFrame:
+    """One row per decision, with its rate change and first trading day.
+
+    ``target_high_before`` is the upper end of the range before the first row.
+    ``event_date`` is the first trading day on or after the decision. It is null
+    until there are prices for that day; the pipeline rejects one that is late.
+    """
+    trading_days = dates.where("is_trading_day").select(
+        F.col("date").alias("trading_day")
+    )
+    previous_high = F.lag("target_high", 1, target_high_before).over(
+        _all_rows_by("decision_date")
+    )
+    change = F.round((F.col("target_high") - previous_high) * 100).cast("int")
+    decisions = spark.createDataFrame(list(rows), FOMC_SCHEMA).withColumn(
+        "rate_change_bps", change
+    )
+    with_event_date = (
+        decisions.join(
+            trading_days, F.col("trading_day") >= F.col("decision_date"), "left"
+        )
+        .groupBy(*decisions.columns)
+        .agg(F.min("trading_day").alias("event_date"))
+    )
+    return with_event_date.select(
+        "decision_date",
+        "event_date",
+        "is_scheduled",
+        "target_low",
+        "target_high",
+        "rate_change_bps",
+        F.when(F.col("rate_change_bps") > 0, "raise")
+        .when(F.col("rate_change_bps") < 0, "cut")
+        .otherwise("hold")
+        .alias("action"),
+    )
+
+
+def fomc_event_windows(
+    decisions: DataFrame, securities: DataFrame, dates: DataFrame, prices: DataFrame
+) -> DataFrame:
+    """Returns before, on and after each decision, for securities listed that day.
+
+    ``prices`` is the output of ``daily_prices``. Each part compounds the daily
+    returns of its trading days. If any of them is missing, the part is null:
+    a return over fewer days would look like a full one.
+    """
+    trading_days = dates.where("is_trading_day").select(
+        "date", F.row_number().over(_all_rows_by("date")).alias("day_number")
+    )
+    events = decisions.join(trading_days, F.col("event_date") == F.col("date")).select(
+        "decision_date", "event_date", F.col("day_number").alias("event_number")
+    )
+    window_days = events.join(
+        trading_days,
+        F.abs(F.col("day_number") - F.col("event_number")) <= EVENT_WINDOW_DAYS,
+    ).select(
+        "decision_date",
+        "event_date",
+        "date",
+        (F.col("day_number") - F.col("event_number")).alias("offset"),
+    )
+    # One row per security: renamed ones have several symbol rows.
+    lifetimes = securities.groupBy("security_id").agg(
+        F.min("valid_from").alias("first_day"),
+        F.max(F.coalesce("valid_to", F.lit(date.max))).alias("last_day"),
+    )
+    market = prices.where(F.col("ticker") == MARKET_TICKER).select(
+        "date", F.col("daily_return").alias("market_return")
+    )
+
+    def in_part(column: str, first: int, last: int) -> Column:
+        return F.when(F.col("offset").between(first, last), F.col(column))
+
+    def part(column: str, first: int, last: int) -> Column:
+        """Compound return from offset ``first`` to ``last``, null if incomplete."""
+        value = in_part(column, first, last)
+        return F.when(
+            F.count(value) == last - first + 1, F.exp(F.sum(F.log1p(value))) - 1
+        )
+
+    parts = {
+        "before": (-EVENT_WINDOW_DAYS, -1),
+        "decision_day": (0, 0),
+        "after": (1, EVENT_WINDOW_DAYS),
+    }
+    return (
+        window_days.join(
+            lifetimes,
+            F.col("event_date").between(F.col("first_day"), F.col("last_day")),
+        )
+        .join(
+            prices.select("security_id", "date", "daily_return"),
+            ["security_id", "date"],
+            "left",
+        )
+        .join(market, "date", "left")
+        .groupBy("security_id", "decision_date", "event_date")
+        .agg(
+            *[
+                part("daily_return", *span).alias(f"return_{n}")
+                for n, span in parts.items()
+            ],
+            *[
+                (part("daily_return", *span) - part("market_return", *span)).alias(
+                    f"return_{n}_minus_spy"
+                )
+                for n, span in parts.items()
+            ],
+            *[
+                F.count(in_part("daily_return", *span)).alias(f"days_{n}")
+                for n, span in parts.items()
+            ],
         )
     )
