@@ -28,11 +28,11 @@ dev = [
 ]
 # Spark on a Databricks workspace (serverless). The default on laptops.
 connect = [
-  "databricks-connect>=16.4,<16.5",
+  "databricks-connect>=16.4,<19.5",
 ]
 # Spark on the local JVM (needs Java 17). Used by CI, which has no workspace.
 spark = [
-  "pyspark>=4.0,<4.1",
+  "pyspark>=4.0,<4.4",
 ]
 
 
