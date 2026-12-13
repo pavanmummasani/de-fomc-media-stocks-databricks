@@ -41,6 +41,7 @@ gold on the next run. These problems fail the run, and the tables that depend
 on the bad data keep their last good version:
 
 - a ticker or rate series with no rows, or an unknown ticker
+- a price from before a security was listed or after it was delisted
 - a closing price of zero or less, or an invalid split or dividend value
 - a day with prices for other tickers but not for SPY, which marks trading days
 - a split and a dividend on the same day: Tiingo does not say whether such a

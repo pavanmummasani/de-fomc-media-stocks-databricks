@@ -114,13 +114,27 @@ def daily_prices(
     """Add the security and its total return since its previous trading day.
 
     The source files all history under a security's latest symbol, so the join
-    uses that one. An unknown ticker keeps a null ``security_id``, which fails
-    the pipeline's data check instead of dropping rows.
+    uses that one. An unknown ticker, or a price from outside the security's
+    life (a symbol reused by another company), gets a null ``security_id``, which
+    fails the pipeline's data check instead of dropping rows.
 
     After a missing day the return is null and ``follows_missing_day`` is true:
     the move since the last price covers more than one trading day.
     """
-    current = securities.where("is_current").select("ticker", "security_id")
+    first_day = F.min("valid_from").over(Window.partitionBy("security_id"))
+    current = (
+        securities.withColumn("first_day", first_day)
+        .where("is_current")
+        .select(
+            "ticker",
+            F.col("security_id").alias("known_id"),
+            "first_day",
+            F.col("valid_to").alias("last_day"),
+        )
+    )
+    in_life = (F.col("date") >= F.col("first_day")) & (
+        F.col("last_day").isNull() | (F.col("date") <= F.col("last_day"))
+    )
     by_day = Window.partitionBy("security_id").orderBy("date")
     follows_missing_day = F.coalesce(
         F.lag("date").over(by_day) < F.col("previous_trading_day"), F.lit(False)
@@ -132,6 +146,7 @@ def daily_prices(
     ).over(by_day) - 1
     return (
         prices.join(current, "ticker", "left")
+        .withColumn("security_id", F.when(in_life, F.col("known_id")))
         .join(dates.select("date", "previous_trading_day"), "date", "left")
         .select(
             "security_id",

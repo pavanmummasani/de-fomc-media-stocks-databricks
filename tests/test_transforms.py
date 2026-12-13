@@ -192,6 +192,30 @@ def test_unknown_ticker_is_kept_without_security(spark: SparkSession) -> None:
     assert [row.security_id for row in rows] == [None]
 
 
+def test_price_outside_the_life_of_a_security_has_no_security(
+    spark: SparkSession,
+) -> None:
+    rows = _daily_prices(
+        spark,
+        [
+            ("SKYD", date(2025, 8, 6), 23.0, 0.0, 1.0),  # before its listing
+            ("SKYD", date(2025, 8, 7), 11.0, 0.0, 1.0),
+            ("WBD", date(2022, 4, 8), 24.0, 0.0, 1.0),  # traded as DISCA
+            ("WBD", date(2026, 10, 5), 30.0, 0.0, 1.0),
+            ("WBD", date(2026, 10, 6), 5.0, 0.0, 1.0),  # after its delisting
+        ],
+    ).collect()
+
+    ids = {(row.ticker, row.date): row.security_id for row in rows}
+    assert ids == {
+        ("SKYD", date(2025, 8, 6)): None,
+        ("SKYD", date(2025, 8, 7)): "skydance_b",
+        ("WBD", date(2022, 4, 8)): "warner_bros_discovery",
+        ("WBD", date(2026, 10, 5)): "warner_bros_discovery",
+        ("WBD", date(2026, 10, 6)): None,
+    }
+
+
 def test_daily_rates_fill_rules(spark: SparkSession) -> None:
     dates = spark.sql(
         "SELECT explode(sequence(DATE'2025-01-30', DATE'2025-02-02')) AS date"

@@ -13,8 +13,8 @@ chooses an incremental refresh or a full recompute for each one.
 
 **Consequence:** Corrections reach gold without merge code, and running twice
 gives the same tables. Readers see the old result until the new one is
-ready. In dev, Databricks refreshes `fct_daily_price` incrementally and
-recomputes the other tables. The silver tables are joined to the list of
+ready. In dev, Databricks can refresh `fct_daily_price` incrementally, but
+picks the cheaper way on each run, often a full recompute. The silver tables are joined to the list of
 expected tickers and series, so that an empty raw table fails the run; before
 that join they were skipped when nothing had changed. At about 18,000 rows
 the cost does not matter.
