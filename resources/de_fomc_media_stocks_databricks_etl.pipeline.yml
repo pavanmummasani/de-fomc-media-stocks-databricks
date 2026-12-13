@@ -8,15 +8,15 @@ resources:
       catalog: ${resources.schemas.de_fomc_media_stocks_databricks_schema.catalog_name}
       schema: ${resources.schemas.de_fomc_media_stocks_databricks_schema.name}
       serverless: true
-      root_path: "../src/de_fomc_media_stocks_databricks_etl"
+      # Databricks puts this folder on the Python path, so transformations can
+      # import the de_fomc_media_stocks_databricks package next to them.
+      root_path: ../src
+
+      # Raw tables, loaded by Dagster and only read here. Names follow the target.
+      configuration:
+        fomc.raw_prices: ${var.catalog}.${bundle.target}_raw_tiingo.daily_prices
+        fomc.raw_rates: ${var.catalog}.${bundle.target}_raw_fred.observations
 
       libraries:
         - glob:
             include: ../src/de_fomc_media_stocks_databricks_etl/transformations/**
-
-      environment:
-        dependencies:
-          # Install this project (and its pyproject.toml dependencies) as an
-          # editable package, so transformations can import de_fomc_media_stocks_databricks.
-          # An absolute path works around https://github.com/databricks/cli/issues/3674.
-          - --editable ${workspace.file_path}

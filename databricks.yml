@@ -6,11 +6,6 @@ bundle:
 include:
   - resources/*.yml
 
-artifacts:
-  python_artifact:
-    type: whl
-    build: uv build --wheel
-
 # Variable declarations. These variables are assigned in the dev/prod targets below.
 variables:
   catalog:
@@ -18,8 +13,8 @@ variables:
   schema:
     description: The schema to use
     # In the dev target, development mode prefixes it per developer
-    # (dev_<user>_de_fomc_media_stocks_databricks).
-    default: de_fomc_media_stocks_databricks
+    # (dev_<user>_fomc_media_stocks).
+    default: fomc_media_stocks
 
 # No workspace host here: the CLI takes it from your login (the DEFAULT profile
 # in ~/.databrickscfg) or from DATABRICKS_HOST in CI.

@@ -8,43 +8,10 @@ The ``spark`` fixture picks its backend from the installed dependency group:
 - ``spark`` (CI): local PySpark on the JVM (Java 17).
 """
 
-import logging
-import os
 from collections.abc import Iterator
-from pathlib import Path
 
 import pytest
 from pyspark.sql import SparkSession
-
-from de_fomc_media_stocks_databricks.config import Settings, get_settings
-
-
-@pytest.fixture
-def isolated_settings(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> Iterator[None]:
-    """Run a test in an empty folder with no settings env vars or cache."""
-    monkeypatch.chdir(tmp_path)
-    # Settings matches env names in any case (app_env, APP_ENV, App_Env).
-    # Linux keeps each spelling as a separate variable, so remove them all.
-    prefix = Settings.model_config.get("env_prefix", "")
-    names = {f"{prefix}{field}".lower() for field in Settings.model_fields}
-    for key in list(os.environ):
-        if key.lower() in names:
-            monkeypatch.delenv(key)
-    get_settings.cache_clear()
-    yield
-    get_settings.cache_clear()
-
-
-@pytest.fixture
-def restore_root_logger() -> Iterator[None]:
-    """Undo configure_logging() so later tests keep pytest's handlers."""
-    root = logging.getLogger()
-    handlers, level = root.handlers[:], root.level
-    yield
-    root.handlers[:] = handlers
-    root.setLevel(level)
 
 
 def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:

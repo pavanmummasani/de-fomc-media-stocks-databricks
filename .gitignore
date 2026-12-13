@@ -1,7 +1,6 @@
-# Secrets: real values live in .env only. Commit .env.example.
+# Secrets never go in git.
 .env
 .env.*
-!.env.example
 
 # Downloaded data never goes in git. Keep local data under /data at the root.
 /data/
