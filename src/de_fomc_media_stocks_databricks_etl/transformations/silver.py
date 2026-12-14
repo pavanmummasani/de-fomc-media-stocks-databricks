@@ -57,6 +57,7 @@ def stg_tiingo__prices() -> DataFrame:
     {
         "has_series_id": "series_id IS NOT NULL",
         "every_series_has_values": "date IS NOT NULL",
+        "one_value_per_day": "date IS NULL OR value IS NOT NULL",
     }
 )
 def stg_fred__rates() -> DataFrame:

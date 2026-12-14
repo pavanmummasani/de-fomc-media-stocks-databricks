@@ -16,6 +16,7 @@ from de_fomc_media_stocks_databricks.transforms import (
     date_dimension,
     fomc_decision_dimension,
     fomc_event_windows,
+    rate_regime_returns,
     security_dimension,
 )
 
@@ -168,3 +169,102 @@ def test_window_follows_the_life_of_a_security(spark: SparkSession) -> None:
     # Renamed from PSKY on October 6: the window runs across the rename.
     skydance = windows["skydance_b", before_end]
     assert skydance.return_after == pytest.approx(1.02**5 - 1)
+
+
+HOLD_RAISE_TWICE_CUT = [
+    FomcDecision(date(2026, 1, 6), 1.0, 1.25),
+    FomcDecision(date(2026, 1, 8), 1.25, 1.5),
+    FomcDecision(date(2026, 1, 13), 1.5, 1.75),
+    FomcDecision(date(2026, 1, 15), 1.25, 1.5),
+    FomcDecision(date(2026, 2, 25), 1.0, 1.25),  # no prices yet
+]
+
+
+def _regimes(
+    spark: SparkSession,
+    closes: list[tuple[str, date, float]],
+    decisions: list[FomcDecision],
+) -> dict[tuple[str, int], Row]:
+    """Regime returns by (security_id, phase_number), through the real gold steps."""
+    silver = _silver(spark, closes)
+    dates = date_dimension(silver)
+    securities = security_dimension(spark, SECURITIES)
+    rows = rate_regime_returns(
+        fomc_decision_dimension(spark, decisions, 1.25, dates),
+        securities,
+        dates,
+        daily_prices(silver, securities, dates),
+    ).collect()
+    result = {(row.security_id, row.phase_number): row for row in rows}
+    assert len(result) == len(rows)
+    return result
+
+
+def test_regime_phases_start_the_day_after_a_new_action(spark: SparkSession) -> None:
+    days = _weekdays(date(2026, 1, 2), date(2026, 1, 20))
+    closes = [*_growing("SPY", days, 0.01), *_growing("DIS", days, 0.02)]
+
+    regimes = _regimes(spark, closes, HOLD_RAISE_TWICE_CUT)
+
+    phases = [regimes["disney", number] for number in (1, 2, 3)]
+    assert max(number for _, number in regimes) == len(phases)
+    assert [(p.regime, p.first_date, p.last_date, p.trading_days) for p in phases] == [
+        ("hold", date(2026, 1, 7), date(2026, 1, 8), 2),
+        # The second raise continues the phase.
+        ("raise", date(2026, 1, 9), date(2026, 1, 15), 5),
+        ("cut", date(2026, 1, 16), date(2026, 1, 20), 3),
+    ]
+    assert phases[1].total_return == pytest.approx(1.02**5 - 1)
+    assert phases[1].average_daily_return == pytest.approx(0.02)
+    assert phases[1].total_return_minus_spy == pytest.approx(1.02**5 - 1.01**5)
+    assert regimes["spy", 2].total_return_minus_spy == pytest.approx(0.0)
+
+
+def test_regime_return_needs_every_day_after_listing(spark: SparkSession) -> None:
+    days = _weekdays(date(2026, 1, 2), date(2026, 1, 20))
+    # Listed on January 5, so its first return is on January 6.
+    versant = [row for row in _growing("VSNT", days, 0.02) if row[1].day >= 5]
+    disney = [row for row in _growing("DIS", days, 0.02) if row[1].day != 12]
+    closes = [*_growing("SPY", days, 0.01), *versant, *disney]
+
+    regimes = _regimes(spark, closes, HOLD_RAISE_TWICE_CUT)
+
+    assert regimes["versant", 1].total_return == pytest.approx(1.02**2 - 1)
+    gap = regimes["disney", 2]
+    assert gap.trading_days == 5
+    assert gap.total_return is None
+    assert gap.average_daily_return is None
+    assert gap.total_return_minus_spy is None
+    assert regimes["disney", 3].total_return == pytest.approx(1.02**3 - 1)
+
+
+def test_regime_leaves_out_the_listing_day(spark: SparkSession) -> None:
+    # Skydance was listed on August 7, 2025, inside the phase.
+    days = _weekdays(date(2025, 8, 4), date(2025, 8, 12))
+    listed = [day for day in days if day >= date(2025, 8, 7)]
+    closes = [*_growing("SPY", days, 0.01), *_growing("SKYD", listed, 0.02)]
+
+    regimes = _regimes(spark, closes, [FomcDecision(date(2025, 8, 4), 1.0, 1.25)])
+
+    skydance = regimes["skydance_b", 1]
+    assert (skydance.first_date, skydance.trading_days) == (date(2025, 8, 8), 3)
+    assert skydance.total_return == pytest.approx(1.02**3 - 1)
+
+
+def test_regime_stops_on_the_last_trading_day(spark: SparkSession) -> None:
+    # Warner Bros. Discovery last traded on October 5, 2026, inside the first phase.
+    days = _weekdays(date(2026, 9, 30), date(2026, 10, 12))
+    traded = [day for day in days if day <= date(2026, 10, 5)]
+    closes = [*_growing("SPY", days, 0.01), *_growing("WBD", traded, 0.02)]
+    decisions = [
+        FomcDecision(date(2026, 9, 30), 1.0, 1.25),
+        FomcDecision(date(2026, 10, 7), 1.25, 1.5),
+    ]
+
+    regimes = _regimes(spark, closes, decisions)
+
+    wbd = regimes["warner_bros_discovery", 1]
+    assert (wbd.last_date, wbd.trading_days) == (date(2026, 10, 5), 3)
+    assert wbd.total_return == pytest.approx(1.02**3 - 1)
+    assert ("spy", 2) in regimes
+    assert ("warner_bros_discovery", 2) not in regimes
