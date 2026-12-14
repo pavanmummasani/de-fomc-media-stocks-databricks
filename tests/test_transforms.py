@@ -1,16 +1,19 @@
-from datetime import date
+from datetime import date, timedelta
 
 import pytest
-from pyspark.sql import DataFrame, SparkSession
+from pyspark.sql import DataFrame, Row, SparkSession
 
 from de_fomc_media_stocks_databricks.securities import SECURITIES
 from de_fomc_media_stocks_databricks.transforms import (
     FRED_SERIES,
+    MIN_SENSITIVITY_DAYS,
+    SENSITIVITY_DAYS,
     clean_prices,
     clean_rates,
     daily_prices,
     daily_rates,
     date_dimension,
+    rate_sensitivity,
     security_dimension,
 )
 
@@ -84,6 +87,22 @@ def test_clean_rates_drops_holidays_and_marks_missing_series(
     assert [row.date for row in rows if row.series_id == "DGS10"] == [date(2026, 1, 2)]
     missing = {row.series_id for row in rows if row.date is None}
     assert missing == set(FRED_SERIES) - {"DGS10"}
+
+
+def test_clean_rates_marks_two_values_for_a_day(spark: SparkSession) -> None:
+    day, next_day = date(2026, 1, 2), date(2026, 1, 5)
+    raw = spark.createDataFrame(
+        [("DGS10", day, 4.0), ("DGS10", day, 4.1), ("DGS10", next_day, 4.2)],
+        "series_id STRING, date DATE, value DOUBLE",
+    )
+
+    rows = clean_rates(raw).where("series_id = 'DGS10'").collect()
+
+    assert sorted((row.date, row.value is None) for row in rows) == [
+        (day, True),
+        (day, True),
+        (next_day, False),
+    ]
 
 
 def test_security_dimension_marks_only_the_latest_symbol(spark: SparkSession) -> None:
@@ -277,3 +296,73 @@ def test_daily_rates_stop_when_a_series_stops(spark: SparkSession) -> None:
 
     # The day itself and seven days after it.
     assert [row.fed_funds_daily for row in rows] == [4.0] * 8 + [None] * 2
+
+
+def _sensitivity(
+    spark: SparkSession, changes: list[float], *, unpublished: int | None = None
+) -> list[Row]:
+    """Disney rows by date. It moves 3% and SPY 1% per 0.10 points of rate change.
+
+    Each change is one trading day, Monday to Friday. Weekends have no prices or rates.
+    ``unpublished`` is the number of a day without a published rate.
+    """
+    monday = date(2026, 1, 5)
+    rate, disney, spy = 4.0, 100.0, 100.0
+    days, rates, closes = [], [], []
+    previous = monday - timedelta(days=3)
+    for number, change in enumerate(changes):
+        week, weekday = divmod(number, 5)
+        day = monday + timedelta(weeks=week, days=weekday)
+        if weekday == 4:
+            days += [(day + timedelta(days=n), False, day) for n in (1, 2)]
+        rate += change * 0.10
+        disney *= 1 + 0.03 * change
+        spy *= 1 + 0.01 * change
+        days.append((day, True, previous))
+        previous = day
+        closes += [("DIS", day, disney, 0.0, 1.0), ("SPY", day, spy, 0.0, 1.0)]
+        if number != unpublished:
+            rates += [("DGS10", day, rate), ("DFF", day, 1.0)]
+    dates = spark.createDataFrame(
+        days, "date DATE, is_trading_day BOOLEAN, previous_trading_day DATE"
+    )
+    prices = daily_prices(
+        _prices(spark, closes), security_dimension(spark, SECURITIES), dates
+    )
+    silver_rates = spark.createDataFrame(
+        rates, "series_id STRING, date DATE, value DOUBLE"
+    )
+    rows = rate_sensitivity(dates, silver_rates, prices)
+    return rows.where("security_id = 'disney'").orderBy("date").collect()
+
+
+def test_rate_sensitivity_finds_a_known_slope(spark: SparkSession) -> None:
+    rows = _sensitivity(spark, [0.1 * (n % 5 - 2) for n in range(130)])
+
+    last = rows[-1]
+    assert last.days_used == SENSITIVITY_DAYS
+    assert last.correlation == pytest.approx(1.0)
+    assert last.beta == pytest.approx(0.03)
+    assert last.beta_minus_spy == pytest.approx(0.02)
+    # The first day has no change, so the count is one behind.
+    enough = rows[MIN_SENSITIVITY_DAYS]
+    too_few = rows[MIN_SENSITIVITY_DAYS - 1]
+    assert (enough.days_used, enough.beta) == (
+        MIN_SENSITIVITY_DAYS,
+        pytest.approx(0.03),
+    )
+    assert (too_few.days_used, too_few.beta, too_few.correlation) == (
+        MIN_SENSITIVITY_DAYS - 1,
+        None,
+        None,
+    )
+
+
+def test_rate_sensitivity_skips_days_around_a_missing_rate(
+    spark: SparkSession,
+) -> None:
+    rows = _sensitivity(spark, [0.1 * (n % 5 - 2) for n in range(130)], unpublished=70)
+
+    assert rows[-1].days_used == SENSITIVITY_DAYS - 2
+    # A carried-over rate would pair two days of rate change with one of returns.
+    assert rows[-1].beta == pytest.approx(0.03)

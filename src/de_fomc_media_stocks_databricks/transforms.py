@@ -28,6 +28,9 @@ MAX_DAYS_CARRIED = 7
 MAX_DAYS_CLOSED = 10
 # Trading days on each side of an FOMC decision.
 EVENT_WINDOW_DAYS = 5
+# Rate sensitivity looks back about six months, and needs most of those days.
+SENSITIVITY_DAYS = 120
+MIN_SENSITIVITY_DAYS = 100
 
 
 def clean_prices(raw: DataFrame, securities: DataFrame) -> DataFrame:
@@ -53,16 +56,22 @@ def clean_prices(raw: DataFrame, securities: DataFrame) -> DataFrame:
 def clean_rates(raw: DataFrame) -> DataFrame:
     """Keep published values. FRED sends empty rows for market holidays.
 
-    A series without any values gets one row with a null ``date``, which fails
-    the pipeline's data check.
+    A series without any values gets one row with a null ``date``. Two rows for
+    the same day get a null ``value``. Both fail the pipeline's data checks.
     """
+    same_day = Window.partitionBy("series_id", "date")
     expected = raw.sparkSession.createDataFrame(
         [(series_id,) for series_id in FRED_SERIES], "series_id STRING"
     )
     return (
         raw.where(F.col("value").isNotNull())
         .join(expected, "series_id", "full")
-        .select("series_id", "date", "value")
+        .withColumn("values_that_day", F.count("*").over(same_day))
+        .select(
+            "series_id",
+            "date",
+            F.when(F.col("values_that_day") == 1, F.col("value")).alias("value"),
+        )
     )
 
 
@@ -225,6 +234,30 @@ def _all_rows_by(column: str) -> WindowSpec:
     return Window.partitionBy(F.lit(1)).orderBy(column)
 
 
+def _lifetimes(securities: DataFrame) -> DataFrame:
+    """First and last day of each security; renamed ones have several symbols."""
+    return securities.groupBy("security_id").agg(
+        F.min("valid_from").alias("first_day"),
+        F.max(F.coalesce("valid_to", F.lit(date.max))).alias("last_day"),
+    )
+
+
+def _market_returns(prices: DataFrame) -> DataFrame:
+    return prices.where(F.col("ticker") == MARKET_TICKER).select(
+        "date", F.col("daily_return").alias("market_return")
+    )
+
+
+def _compound(daily_return: Column, days: Column) -> Column:
+    """Total of the daily returns, null unless there are ``days`` of them.
+
+    A return over fewer days would look like a full one.
+    """
+    return F.when(
+        F.count(daily_return) == days, F.exp(F.sum(F.log1p(daily_return))) - 1
+    )
+
+
 def fomc_decision_dimension(
     spark: SparkSession,
     rows: Sequence[FomcDecision],
@@ -274,8 +307,7 @@ def fomc_event_windows(
     """Returns before, on and after each decision, for securities listed that day.
 
     ``prices`` is the output of ``daily_prices``. Each part compounds the daily
-    returns of its trading days. If any of them is missing, the part is null:
-    a return over fewer days would look like a full one.
+    returns of its trading days. If any of them is missing, the part is null.
     """
     trading_days = dates.where("is_trading_day").select(
         "date", F.row_number().over(_all_rows_by("date")).alias("day_number")
@@ -292,24 +324,13 @@ def fomc_event_windows(
         "date",
         (F.col("day_number") - F.col("event_number")).alias("offset"),
     )
-    # One row per security: renamed ones have several symbol rows.
-    lifetimes = securities.groupBy("security_id").agg(
-        F.min("valid_from").alias("first_day"),
-        F.max(F.coalesce("valid_to", F.lit(date.max))).alias("last_day"),
-    )
-    market = prices.where(F.col("ticker") == MARKET_TICKER).select(
-        "date", F.col("daily_return").alias("market_return")
-    )
 
     def in_part(column: str, first: int, last: int) -> Column:
         return F.when(F.col("offset").between(first, last), F.col(column))
 
     def part(column: str, first: int, last: int) -> Column:
         """Compound return from offset ``first`` to ``last``, null if incomplete."""
-        value = in_part(column, first, last)
-        return F.when(
-            F.count(value) == last - first + 1, F.exp(F.sum(F.log1p(value))) - 1
-        )
+        return _compound(in_part(column, first, last), F.lit(last - first + 1))
 
     parts = {
         "before": (-EVENT_WINDOW_DAYS, -1),
@@ -318,7 +339,7 @@ def fomc_event_windows(
     }
     return (
         window_days.join(
-            lifetimes,
+            _lifetimes(securities),
             F.col("event_date").between(F.col("first_day"), F.col("last_day")),
         )
         .join(
@@ -326,7 +347,7 @@ def fomc_event_windows(
             ["security_id", "date"],
             "left",
         )
-        .join(market, "date", "left")
+        .join(_market_returns(prices), "date", "left")
         .groupBy("security_id", "decision_date", "event_date")
         .agg(
             *[
@@ -343,5 +364,121 @@ def fomc_event_windows(
                 F.count(in_part("daily_return", *span)).alias(f"days_{n}")
                 for n, span in parts.items()
             ],
+        )
+    )
+
+
+def rate_regime_returns(
+    decisions: DataFrame, securities: DataFrame, dates: DataFrame, prices: DataFrame
+) -> DataFrame:
+    """Returns per security in each phase of raising, holding or cutting rates.
+
+    A phase is a run of decisions with the same action. It starts on the trading
+    day after its first decision and ends on the day of the decision that starts
+    the next phase. Days before the first decision belong to no phase.
+
+    A security only counts the days after its listing day, which has no return.
+    If the return of any other day is missing, the phase's returns are null.
+    """
+    by_decision = _all_rows_by("event_date")
+    is_new_phase = F.coalesce(
+        F.col("action") != F.lag("action").over(by_decision), F.lit(True)
+    )
+    phases = (
+        # The newest decision can have no prices yet.
+        decisions.where("event_date IS NOT NULL")
+        .withColumn("is_new_phase", is_new_phase)
+        .withColumn(
+            "phase_number", F.sum(F.col("is_new_phase").cast("int")).over(by_decision)
+        )
+        .groupBy("phase_number", F.col("action").alias("regime"))
+        .agg(F.min("event_date").alias("starts_after"))
+        .withColumn(
+            "ends_on",
+            F.coalesce(
+                F.lead("starts_after").over(_all_rows_by("phase_number")),
+                F.lit(date.max),
+            ),
+        )
+    )
+    total_return = _compound(F.col("daily_return"), F.count("*"))
+    return (
+        dates.where("is_trading_day")
+        .select("date")
+        .join(
+            phases,
+            (F.col("date") > F.col("starts_after"))
+            & (F.col("date") <= F.col("ends_on")),
+        )
+        .join(
+            _lifetimes(securities),
+            (F.col("date") > F.col("first_day")) & (F.col("date") <= F.col("last_day")),
+        )
+        .join(
+            prices.select("security_id", "date", "daily_return"),
+            ["security_id", "date"],
+            "left",
+        )
+        .join(_market_returns(prices), "date", "left")
+        .groupBy("security_id", "phase_number", "regime")
+        .agg(
+            F.min("date").alias("first_date"),
+            F.max("date").alias("last_date"),
+            F.count("*").alias("trading_days"),
+            total_return.alias("total_return"),
+            F.when(total_return.isNotNull(), F.avg("daily_return")).alias(
+                "average_daily_return"
+            ),
+            (total_return - _compound(F.col("market_return"), F.count("*"))).alias(
+                "total_return_minus_spy"
+            ),
+        )
+    )
+
+
+def rate_sensitivity(
+    dates: DataFrame, rates: DataFrame, prices: DataFrame
+) -> DataFrame:
+    """How each security moved with the 10-year Treasury rate, per trading day.
+
+    Every row looks back over the security's last ``SENSITIVITY_DAYS`` days.
+    ``beta`` is the slope of a simple regression: the average return on a day
+    when the rate rises by 0.10 percentage points.
+
+    ``rates`` holds published values only. On some days stocks trade but the rate
+    is not published; that day and the next have no one-day change and are left
+    out. With fewer than ``MIN_SENSITIVITY_DAYS`` days the results are null.
+    """
+    published = rates.where(F.col("series_id") == "DGS10").select("date", "value")
+    change = F.col("value") - F.lag("value").over(_all_rows_by("date"))
+    rate_changes = (
+        dates.where("is_trading_day")
+        .select("date")
+        .join(published, "date", "left")
+        .select("date", (change / 0.10).alias("rate_change"))
+    )
+    look_back = (
+        Window.partitionBy("security_id")
+        .orderBy("date")
+        .rowsBetween(1 - SENSITIVITY_DAYS, Window.currentRow)
+    )
+    days_used = F.count(F.col("daily_return") * F.col("rate_change")).over(look_back)
+    minus_spy = F.col("daily_return") - F.col("market_return")
+
+    def if_enough(value: Column) -> Column:
+        return F.when(F.col("days_used") >= MIN_SENSITIVITY_DAYS, value.over(look_back))
+
+    return (
+        prices.select("security_id", "date", "daily_return")
+        .join(rate_changes, "date", "left")
+        .join(_market_returns(prices), "date", "left")
+        .withColumn("days_used", days_used)
+        .select(
+            "security_id",
+            "date",
+            "days_used",
+            if_enough(F.corr("daily_return", "rate_change")).alias("correlation"),
+            if_enough(F.regr_slope("daily_return", "rate_change")).alias("beta"),
+            if_enough(F.regr_slope(minus_spy, "rate_change")).alias("beta_minus_spy"),
         )
     )

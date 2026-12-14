@@ -29,6 +29,13 @@ flowchart LR
         dim_security --> fct_fomc_event_window
         dim_date --> fct_fomc_event_window
         fct_daily_price --> fct_fomc_event_window
+        dim_fomc_decision --> fct_returns_by_rate_regime
+        dim_security --> fct_returns_by_rate_regime
+        dim_date --> fct_returns_by_rate_regime
+        fct_daily_price --> fct_returns_by_rate_regime
+        stg_fred__rates --> fct_rate_sensitivity
+        dim_date --> fct_rate_sensitivity
+        fct_daily_price --> fct_rate_sensitivity
     end
 ```
 
@@ -46,6 +53,8 @@ front.
 | `fct_daily_rates` | calendar day | Daily rates carry over weekends and holidays |
 | `dim_fomc_decision` | FOMC rate decision | Target range and change, including decisions to hold |
 | `fct_fomc_event_window` | security and decision | Returns for the 5 trading days before, the decision day, and the 5 after |
+| `fct_returns_by_rate_regime` | security and phase | Returns while the Fed was raising, holding or cutting rates |
+| `fct_rate_sensitivity` | security and trading day | Correlation and beta to the 10-year Treasury rate over 120 trading days |
 
 The tables are materialized views, so a correction in the raw data reaches
 gold on the next run. These problems fail the run, and the tables that depend
@@ -53,11 +62,13 @@ on the bad data keep their last good version:
 
 - a ticker or rate series with no rows, or an unknown ticker
 - a price from before a security was listed or after it was delisted
-- two prices for one ticker on the same day
+- two prices for one ticker, or two values for one rate series, on the same day
 - a closing price of zero or less, or an invalid split or dividend value
 - a day with prices for other tickers but not for SPY, which marks trading days
 - a split and a dividend on the same day: Tiingo does not say whether such a
-  dividend is per old or new share, so check it by hand first
+  dividend is per old or new share. This has not happened since 2020. If it
+  does, find out from the company's announcement, then handle that day in
+  `daily_prices` (`transforms.py`) and let it pass the check in `silver.py`
 - an FOMC decision day without prices, when later days have them
 
 These problems only give a warning in the pipeline:
@@ -68,7 +79,21 @@ These problems only give a warning in the pipeline:
 - a high price below the low price; the row is kept as it is
 - prices that reach the next FOMC decision date: add the new decision to
   `fomc.py` and move `NEXT_DECISION_DATE`
-- a security without a return on a decision day
+- a security without a return on a decision day, or with a missing day in a phase
+
+The last two tables show what happened at the same time, not what the Fed caused.
+Some phases are only a few days long, so check `trading_days` before you compare
+them. To combine phases into one number per regime, compound their returns:
+
+```sql
+SELECT security_id, regime, sum(trading_days) AS trading_days,
+       exp(sum(ln(1 + total_return))) - 1 AS total_return
+FROM fct_returns_by_rate_regime
+GROUP BY security_id, regime;
+```
+
+`sum` skips a phase whose return is null, so filter on `total_return IS NOT NULL`
+if the pipeline warned about one.
 
 Join `fct_daily_price` to `dim_security` on `security_id` and `is_current`.
 Joining on `security_id` alone counts renamed securities twice:
@@ -103,8 +128,9 @@ Know these limits when you use the tables:
   starts that year, and for October 2026, which has no month to compare with.
 - Daily rates repeat the last published value for up to seven days. The newest days can still show
   the previous rate until FRED publishes; the next run corrects them.
-- A ticker that stops updating gives no warning here. The Dagster check
-  `prices_are_current` covers that.
+- A ticker that stops updating shows here only as a missing day in the current
+  phase (`no_missing_day_in_phase`). The Dagster check `prices_are_current`
+  looks for it directly.
 - A day missing for every ticker looks like a market holiday, so the next
   `daily_return` covers two trading days. An FOMC window then reaches one day
   further and still looks complete.

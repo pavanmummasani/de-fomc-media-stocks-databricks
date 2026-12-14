@@ -11,11 +11,15 @@ from de_fomc_media_stocks_databricks.fomc import (
 from de_fomc_media_stocks_databricks.securities import HISTORY_START, SECURITIES
 from de_fomc_media_stocks_databricks.transforms import (
     EVENT_WINDOW_DAYS,
+    MIN_SENSITIVITY_DAYS,
+    SENSITIVITY_DAYS,
     daily_prices,
     daily_rates,
     date_dimension,
     fomc_decision_dimension,
     fomc_event_windows,
+    rate_regime_returns,
+    rate_sensitivity,
     security_dimension,
 )
 
@@ -104,4 +108,32 @@ def fct_fomc_event_window() -> DataFrame:
         _table("dim_security"),
         _table("dim_date"),
         _table("fct_daily_price"),
+    )
+
+
+@dp.materialized_view(
+    comment="Total returns while the Fed was raising, holding or cutting rates, one "
+    "row per security and phase. A phase is a run of decisions with the same "
+    "action, and starts on the trading day after the first one. first_date, "
+    "last_date and trading_days are the security's own days in the phase."
+)
+@dp.expect("no_missing_day_in_phase", "total_return IS NOT NULL")
+def fct_returns_by_rate_regime() -> DataFrame:
+    return rate_regime_returns(
+        _table("dim_fomc_decision"),
+        _table("dim_security"),
+        _table("dim_date"),
+        _table("fct_daily_price"),
+    )
+
+
+@dp.materialized_view(
+    comment="How each security moved with the 10-year Treasury rate, one row per "
+    f"security and trading day, looking back {SENSITIVITY_DAYS} trading days. beta is "
+    "the average return (0.01 is 1%) on a day when the rate rises 0.10 percentage "
+    f"points. Null with fewer than {MIN_SENSITIVITY_DAYS} usable days."
+)
+def fct_rate_sensitivity() -> DataFrame:
+    return rate_sensitivity(
+        _table("dim_date"), _silver("stg_fred__rates"), _table("fct_daily_price")
     )
