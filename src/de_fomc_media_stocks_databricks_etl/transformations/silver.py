@@ -11,15 +11,24 @@ from de_fomc_media_stocks_databricks.transforms import (
 )
 
 
+def _setting(key: str) -> str:
+    """Read a value from the pipeline configuration."""
+    # str() is for mypy: get() without a default raises when the key is missing.
+    return str(SparkSession.active().conf.get(key))
+
+
 def _raw(setting: str) -> DataFrame:
     """Read the raw table named in the pipeline configuration."""
-    spark = SparkSession.active()
-    # str() is for mypy: get() without a default raises when the key is missing.
-    return spark.read.table(str(spark.conf.get(setting)))
+    return SparkSession.active().read.table(_setting(setting))
+
+
+# Full names, because the pipeline's default schema is gold.
+SILVER = _setting("fomc.silver_schema")
 
 
 @dp.materialized_view(
-    comment="Daily prices as traded (unadjusted), one row per ticker and day."
+    name=f"{SILVER}.stg_tiingo__prices",
+    comment="Daily prices as traded (unadjusted), one row per ticker and day.",
 )
 @dp.expect_all_or_fail(
     {
@@ -35,17 +44,20 @@ def _raw(setting: str) -> DataFrame:
     }
 )
 @dp.expect("high_not_below_low", "high >= low")
-def silver_prices() -> DataFrame:
+def stg_tiingo__prices() -> DataFrame:
     securities = security_dimension(SparkSession.active(), SECURITIES)
     return clean_prices(_raw("fomc.raw_prices"), securities)
 
 
-@dp.materialized_view(comment="Published FRED values, one row per series and day.")
+@dp.materialized_view(
+    name=f"{SILVER}.stg_fred__rates",
+    comment="Published FRED values, one row per series and day.",
+)
 @dp.expect_all_or_fail(
     {
         "has_series_id": "series_id IS NOT NULL",
         "every_series_has_values": "date IS NOT NULL",
     }
 )
-def silver_rates() -> DataFrame:
+def stg_fred__rates() -> DataFrame:
     return clean_rates(_raw("fomc.raw_rates"))

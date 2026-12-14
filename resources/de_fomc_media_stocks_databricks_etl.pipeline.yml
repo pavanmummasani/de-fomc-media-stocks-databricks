@@ -3,10 +3,11 @@ resources:
   pipelines:
     de_fomc_media_stocks_databricks_etl:
       # Pipeline names must be unique in a workspace.
-      name: de_fomc_media_stocks_databricks_etl
-      # Referencing the schema resource makes the bundle create it first.
-      catalog: ${resources.schemas.de_fomc_media_stocks_databricks_schema.catalog_name}
-      schema: ${resources.schemas.de_fomc_media_stocks_databricks_schema.name}
+      name: fomc_media_stocks_databricks_elt
+      # Default for tables without a schema in their name: gold. Referencing the
+      # schema resources makes the bundle create them first.
+      catalog: ${resources.schemas.gold.catalog_name}
+      schema: ${resources.schemas.gold.name}
       serverless: true
       # Databricks puts this folder on the Python path, so transformations can
       # import the de_fomc_media_stocks_databricks package next to them.
@@ -16,6 +17,7 @@ resources:
       configuration:
         fomc.raw_prices: ${var.catalog}.${bundle.target}_raw_tiingo.daily_prices
         fomc.raw_rates: ${var.catalog}.${bundle.target}_raw_fred.observations
+        fomc.silver_schema: ${resources.schemas.silver.catalog_name}.${resources.schemas.silver.name}
 
       libraries:
         - glob:

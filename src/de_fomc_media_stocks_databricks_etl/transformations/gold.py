@@ -21,7 +21,13 @@ from de_fomc_media_stocks_databricks.transforms import (
 
 
 def _table(name: str) -> DataFrame:
+    """Read a gold table; gold is the pipeline's default schema."""
     return SparkSession.active().read.table(name)
+
+
+def _silver(name: str) -> DataFrame:
+    schema = SparkSession.active().conf.get("fomc.silver_schema")
+    return _table(f"{schema}.{name}")
 
 
 @dp.materialized_view(
@@ -39,7 +45,7 @@ def dim_security() -> DataFrame:
 # Warns after each FOMC meeting until fomc.py has the new decision.
 @dp.expect("fomc_decisions_are_current", f"date < DATE'{NEXT_DECISION_DATE}'")
 def dim_date() -> DataFrame:
-    return date_dimension(_table("silver_prices"))
+    return date_dimension(_silver("stg_tiingo__prices"))
 
 
 @dp.materialized_view(
@@ -52,7 +58,7 @@ def dim_date() -> DataFrame:
 @dp.expect("no_missing_day", "NOT follows_missing_day")
 def fct_daily_price() -> DataFrame:
     return daily_prices(
-        _table("silver_prices"), _table("dim_security"), _table("dim_date")
+        _silver("stg_tiingo__prices"), _table("dim_security"), _table("dim_date")
     )
 
 
@@ -67,7 +73,7 @@ def fct_daily_price() -> DataFrame:
     "OR (fed_funds_daily IS NOT NULL AND treasury_10y IS NOT NULL)",
 )
 def fct_daily_rates() -> DataFrame:
-    return daily_rates(_table("dim_date"), _table("silver_rates"))
+    return daily_rates(_table("dim_date"), _silver("stg_fred__rates"))
 
 
 @dp.materialized_view(

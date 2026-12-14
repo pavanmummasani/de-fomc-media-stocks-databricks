@@ -14,16 +14,16 @@ flowchart LR
         fred[(dev_raw_fred.observations)]
     end
     subgraph Silver
-        tiingo --> silver_prices
-        fred --> silver_rates
+        tiingo --> stg_tiingo__prices
+        fred --> stg_fred__rates
     end
     subgraph Gold
-        silver_prices --> dim_date
-        silver_prices --> fct_daily_price
+        stg_tiingo__prices --> dim_date
+        stg_tiingo__prices --> fct_daily_price
         dim_security --> fct_daily_price
         dim_date --> fct_daily_price
         dim_date --> fct_daily_rates
-        silver_rates --> fct_daily_rates
+        stg_fred__rates --> fct_daily_rates
         dim_date --> dim_fomc_decision
         dim_fomc_decision --> fct_fomc_event_window
         dim_security --> fct_fomc_event_window
@@ -32,10 +32,14 @@ flowchart LR
     end
 ```
 
+Each layer has its own schema: `fomc_media_stocks_silver` for the `stg_` tables
+and `fomc_media_stocks_gold` for the rest. A dev deploy adds `dev_<user>_` in
+front.
+
 | Table | One row per | Notes |
 | ----- | ----------- | ----- |
-| `silver_prices` | ticker and trading day | Prices as traded, not adjusted |
-| `silver_rates` | series and day | Empty FRED rows (holidays) removed |
+| `stg_tiingo__prices` | ticker and trading day | Prices as traded, not adjusted |
+| `stg_fred__rates` | series and day | Empty FRED rows (holidays) removed |
 | `dim_security` | security and symbol | Symbol history, such as PSKY to SKYD |
 | `dim_date` | calendar day | Flag for trading days, and the trading day before |
 | `fct_daily_price` | security and trading day | `daily_return` includes splits and dividends |
@@ -159,13 +163,15 @@ UV_NO_SYNC=1 uv run poe check
 
 ```bash
 databricks bundle validate             # check config against the workspace
-databricks bundle deploy               # dev target: [dev <you>] copies, personal schema
+databricks bundle deploy               # dev target: [dev <you>] copies, personal schemas
 databricks bundle run de_fomc_media_stocks_databricks_job
 ```
 
-Dagster must have loaded the raw tables first. Run the job by hand after
-each load; Dagster will start it once that is built. Only `dev` is in use: `prod`
-reads `prod_raw_*` tables, which do not exist yet.
+Dagster must have loaded the raw tables first. After each load it also starts
+the job, so run it by hand only after a change here. Dagster finds the job by its
+name, `fomc_media_stocks_transform_prices_and_rates`: after a rename, change
+`databricks_job_name` in that repo too. Only `dev` is in use: `prod` reads
+`prod_raw_*` tables, which do not exist yet.
 
 ## Repository setup (once, on GitHub)
 
@@ -198,7 +204,7 @@ databricks.yml                bundle: variables, dev and prod targets
 resources/
   de_fomc_media_stocks_databricks.job.yml          job: pipeline refresh, no schedule
   de_fomc_media_stocks_databricks_etl.pipeline.yml Lakeflow pipeline (serverless)
-  de_fomc_media_stocks_databricks.schema.yml       schema the pipeline writes to
+  de_fomc_media_stocks_databricks.schema.yml       silver and gold schemas
 src/de_fomc_media_stocks_databricks/
   securities.py      reference data: securities and their symbols
   fomc.py            reference data: FOMC decisions and target ranges

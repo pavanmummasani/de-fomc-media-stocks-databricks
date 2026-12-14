@@ -150,7 +150,7 @@ def daily_prices(
         F.coalesce(last_price_day < F.col("previous_trading_day"), F.lit(False)),
     )
     # Prices are unadjusted: put the split and the dividend back. The data check
-    # on silver_prices rejects days that have both.
+    # on stg_tiingo__prices rejects days that have both.
     total_return = (F.col("close") * F.col("split_factor") + F.col("div_cash")) / F.lag(
         "close"
     ).over(by_day) - 1
