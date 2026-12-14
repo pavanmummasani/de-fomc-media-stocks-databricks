@@ -1,8 +1,13 @@
-# The schema the pipeline writes its silver and gold tables to. The bundle
-# creates it on deploy, and `bundle destroy` drops it with its tables.
+# One schema per layer. The bundle creates them on deploy, and `bundle destroy`
+# drops them with their tables. The dev target adds a prefix per developer
+# (dev_<user>_fomc_media_stocks_gold).
 resources:
   schemas:
-    de_fomc_media_stocks_databricks_schema:
+    silver:
       catalog_name: ${var.catalog}
-      name: ${var.schema}
-      comment: Silver and gold tables for media stocks and FOMC decisions.
+      name: fomc_media_stocks_silver
+      comment: Cleaned prices and rates, one table per source.
+    gold:
+      catalog_name: ${var.catalog}
+      name: fomc_media_stocks_gold
+      comment: Dimensions and facts on media stocks and FOMC decisions.

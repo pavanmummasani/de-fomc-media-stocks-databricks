@@ -1,11 +1,11 @@
-# The main job: refresh the pipeline. It has no schedule: Dagster
-# (de-fomc-media-stocks-dagster) will start it after each load of the raw
-# tables. Until that is built, run it by hand.
+# The main job: build the silver and gold tables. It has no schedule: Dagster
+# (de-fomc-media-stocks-dagster) starts it after each load of the raw tables and
+# finds it by name, so change `databricks_job_name` there when you rename it.
 resources:
   jobs:
     de_fomc_media_stocks_databricks_job:
-      name: de_fomc_media_stocks_databricks_job
+      name: fomc_media_stocks_transform_prices_and_rates
       tasks:
-        - task_key: refresh_pipeline
+        - task_key: build_silver_and_gold
           pipeline_task:
             pipeline_id: ${resources.pipelines.de_fomc_media_stocks_databricks_etl.id}
