@@ -38,6 +38,8 @@ class FomcDecision(NamedTuple):
 # Upper end of the range before the first decision below (set October 2019).
 TARGET_HIGH_BEFORE = 1.75
 NEXT_DECISION_DATE = date(2027, 1, 27)
+# Statements without a rate decision, left out of the tone table too.
+STATEMENTS_WITHOUT_DECISION = (date(2020, 3, 23),)
 
 FOMC_DECISIONS = (
     FomcDecision(date(2020, 1, 29), 1.50, 1.75),

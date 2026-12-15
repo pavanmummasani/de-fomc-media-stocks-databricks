@@ -6,10 +6,13 @@ so tests can run them on small in-memory DataFrames.
 
 from collections.abc import Sequence
 from datetime import date
+from functools import reduce
+from operator import add
 
 from pyspark.sql import Column, DataFrame, SparkSession, Window, WindowSpec
 from pyspark.sql import functions as F
 
+from . import tone
 from .fomc import FomcDecision
 from .securities import Security
 
@@ -258,6 +261,21 @@ def _compound(daily_return: Column, days: Column) -> Column:
     )
 
 
+def _with_event_date(events: DataFrame, day: str, dates: DataFrame) -> DataFrame:
+    """Add ``event_date``: the first trading day on or after column ``day``.
+
+    It is null until there are prices for that day.
+    """
+    trading_days = dates.where("is_trading_day").select(
+        F.col("date").alias("trading_day")
+    )
+    return (
+        events.join(trading_days, F.col("trading_day") >= F.col(day), "left")
+        .groupBy(*events.columns)
+        .agg(F.min("trading_day").alias("event_date"))
+    )
+
+
 def fomc_decision_dimension(
     spark: SparkSession,
     rows: Sequence[FomcDecision],
@@ -270,9 +288,6 @@ def fomc_decision_dimension(
     ``event_date`` is the first trading day on or after the decision. It is null
     until there are prices for that day; the pipeline rejects one that is late.
     """
-    trading_days = dates.where("is_trading_day").select(
-        F.col("date").alias("trading_day")
-    )
     previous_high = F.lag("target_high", 1, target_high_before).over(
         _all_rows_by("decision_date")
     )
@@ -280,14 +295,7 @@ def fomc_decision_dimension(
     decisions = spark.createDataFrame(list(rows), FOMC_SCHEMA).withColumn(
         "rate_change_bps", change
     )
-    with_event_date = (
-        decisions.join(
-            trading_days, F.col("trading_day") >= F.col("decision_date"), "left"
-        )
-        .groupBy(*decisions.columns)
-        .agg(F.min("trading_day").alias("event_date"))
-    )
-    return with_event_date.select(
+    return _with_event_date(decisions, "decision_date", dates).select(
         "decision_date",
         "event_date",
         "is_scheduled",
@@ -301,25 +309,33 @@ def fomc_decision_dimension(
     )
 
 
-def fomc_event_windows(
-    decisions: DataFrame, securities: DataFrame, dates: DataFrame, prices: DataFrame
+def event_windows(
+    events: DataFrame,
+    key: str,
+    day: str,
+    securities: DataFrame,
+    dates: DataFrame,
+    prices: DataFrame,
 ) -> DataFrame:
-    """Returns before, on and after each decision, for securities listed that day.
+    """Returns before, on and after each event, for securities listed that day.
 
-    ``prices`` is the output of ``daily_prices``. Each part compounds the daily
-    returns of its trading days. If any of them is missing, the part is null.
+    ``events`` has one row per ``key``, with its first trading day in
+    ``event_date``. ``day`` names the event day in the columns, as in
+    ``return_decision_day``. ``prices`` is the output of ``daily_prices``. Each
+    part compounds the daily returns of its trading days. If any of them is
+    missing, the part is null.
     """
     trading_days = dates.where("is_trading_day").select(
         "date", F.row_number().over(_all_rows_by("date")).alias("day_number")
     )
-    events = decisions.join(trading_days, F.col("event_date") == F.col("date")).select(
-        "decision_date", "event_date", F.col("day_number").alias("event_number")
+    starts = events.join(trading_days, F.col("event_date") == F.col("date")).select(
+        key, "event_date", F.col("day_number").alias("event_number")
     )
-    window_days = events.join(
+    window_days = starts.join(
         trading_days,
         F.abs(F.col("day_number") - F.col("event_number")) <= EVENT_WINDOW_DAYS,
     ).select(
-        "decision_date",
+        key,
         "event_date",
         "date",
         (F.col("day_number") - F.col("event_number")).alias("offset"),
@@ -334,7 +350,7 @@ def fomc_event_windows(
 
     parts = {
         "before": (-EVENT_WINDOW_DAYS, -1),
-        "decision_day": (0, 0),
+        day: (0, 0),
         "after": (1, EVENT_WINDOW_DAYS),
     }
     return (
@@ -348,7 +364,7 @@ def fomc_event_windows(
             "left",
         )
         .join(_market_returns(prices), "date", "left")
-        .groupBy("security_id", "decision_date", "event_date")
+        .groupBy("security_id", key, "event_date")
         .agg(
             *[
                 part("daily_return", *span).alias(f"return_{n}")
@@ -364,6 +380,115 @@ def fomc_event_windows(
                 F.count(in_part("daily_return", *span)).alias(f"days_{n}")
                 for n, span in parts.items()
             ],
+        )
+    )
+
+
+def clean_documents(raw: DataFrame, left_out: Sequence[date]) -> DataFrame:
+    """Keep the paragraphs of running text, without footnote marks.
+
+    Drops names and titles (attendance lists), headings on their own line,
+    footnotes, votes and the press office line. ``left_out`` are meetings of
+    statements without a rate decision; those statements are dropped.
+    """
+    without_decision = (F.col("document_type") == "statement") & F.col(
+        "meeting_date"
+    ).isin(list(left_out))
+    paragraphs = F.split(
+        F.regexp_replace("text", tone.FOOTNOTE_MARK, ""), tone.PARAGRAPH_BREAK
+    )
+    kept = F.filter(
+        paragraphs,
+        lambda p: p.rlike(tone.SENTENCE_PARAGRAPH) & ~p.rlike(tone.BOILERPLATE),
+    )
+    return raw.where(~without_decision).select(
+        "document_id",
+        "document_type",
+        "meeting_date",
+        "release_date",
+        F.array_join(kept, tone.PARAGRAPH_BREAK).alias("text"),
+    )
+
+
+def split_sentences(documents: DataFrame) -> DataFrame:
+    """One row per sentence, numbered from 1 within its document."""
+    sentences = F.filter(F.split("text", tone.SENTENCE_BREAK), lambda s: s != "")
+    return documents.select("document_id", F.posexplode(sentences)).select(
+        "document_id",
+        (F.col("pos") + 1).alias("sentence_number"),
+        F.col("col").alias("sentence"),
+    )
+
+
+def _matches(text: Column, patterns: tuple[str, ...]) -> Column:
+    counts = [F.regexp_count(text, F.lit(rf"(?iU)\b{p}\b")) for p in patterns]
+    return reduce(add, counts)
+
+
+def score_sentences(sentences: DataFrame) -> DataFrame:
+    """Add the hawkish and dovish matches, a score from -1 to 1, and its label."""
+    matches = sentences.withColumns(
+        {
+            "hawkish_matches": _matches(F.col("sentence"), tone.HAWKISH),
+            "dovish_matches": _matches(F.col("sentence"), tone.DOVISH),
+        }
+    )
+    scored = matches.withColumn(
+        "score",
+        (F.col("hawkish_matches") - F.col("dovish_matches"))
+        / F.greatest(F.col("hawkish_matches") + F.col("dovish_matches"), F.lit(1)),
+    )
+    return scored.withColumn(
+        "label",
+        F.when(F.abs("score") < tone.NEUTRAL_BELOW, "neutral")
+        .when(F.col("score") > 0, "hawkish")
+        .otherwise("dovish"),
+    )
+
+
+def fomc_sentiment(
+    documents: DataFrame,
+    sentences: DataFrame,
+    decisions: DataFrame,
+    dates: DataFrame,
+) -> DataFrame:
+    """Tone of each statement and minutes, with its decision and first trading day.
+
+    ``tone`` is (hawkish - dovish sentences) / all sentences, from -1 to 1, as in
+    Shah et al. 2023. ``action`` is null for a meeting missing from the decisions.
+    """
+    counts = sentences.groupBy("document_id").agg(
+        F.count("*").alias("sentences"),
+        F.count_if(F.col("label") == "hawkish").alias("hawkish_sentences"),
+        F.count_if(F.col("label") == "dovish").alias("dovish_sentences"),
+    )
+    with_counts = (
+        documents.drop("text")
+        .join(counts, "document_id", "left")
+        .fillna(0, ["sentences", "hawkish_sentences", "dovish_sentences"])
+    )
+    rates = decisions.select(
+        F.col("decision_date").alias("meeting_date"), "action", "rate_change_bps"
+    )
+    return (
+        _with_event_date(with_counts, "release_date", dates)
+        .join(rates, "meeting_date", "left")
+        .select(
+            "document_id",
+            "document_type",
+            "meeting_date",
+            "release_date",
+            "event_date",
+            "action",
+            "rate_change_bps",
+            "sentences",
+            "hawkish_sentences",
+            "dovish_sentences",
+            F.when(
+                F.col("sentences") > 0,
+                (F.col("hawkish_sentences") - F.col("dovish_sentences"))
+                / F.col("sentences"),
+            ).alias("tone"),
         )
     )
 

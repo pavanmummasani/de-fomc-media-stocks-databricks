@@ -17,6 +17,7 @@ resources:
       configuration:
         fomc.raw_prices: ${var.catalog}.${bundle.target}_raw_tiingo.daily_prices
         fomc.raw_rates: ${var.catalog}.${bundle.target}_raw_fred.observations
+        fomc.raw_documents: ${var.catalog}.${bundle.target}_raw_fomc.documents
         fomc.silver_schema: ${resources.schemas.silver.catalog_name}.${resources.schemas.silver.name}
 
       libraries:

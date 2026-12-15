@@ -1,13 +1,17 @@
-"""Silver tables: raw data with the loader's columns and empty rows removed."""
+"""Silver tables: raw data cleaned, and FOMC texts split into scored sentences."""
 
 import pyspark.pipelines as dp
 from pyspark.sql import DataFrame, SparkSession
 
+from de_fomc_media_stocks_databricks.fomc import STATEMENTS_WITHOUT_DECISION
 from de_fomc_media_stocks_databricks.securities import SECURITIES
 from de_fomc_media_stocks_databricks.transforms import (
+    clean_documents,
     clean_prices,
     clean_rates,
+    score_sentences,
     security_dimension,
+    split_sentences,
 )
 
 
@@ -22,6 +26,7 @@ def _raw(setting: str) -> DataFrame:
     return SparkSession.active().read.table(_setting(setting))
 
 
+WITHOUT_DECISION = ", ".join(str(day) for day in STATEMENTS_WITHOUT_DECISION)
 # Full names, because the pipeline's default schema is gold.
 SILVER = _setting("fomc.silver_schema")
 
@@ -62,3 +67,32 @@ def stg_tiingo__prices() -> DataFrame:
 )
 def stg_fred__rates() -> DataFrame:
     return clean_rates(_raw("fomc.raw_rates"))
+
+
+@dp.materialized_view(
+    name=f"{SILVER}.stg_fomc__documents",
+    comment="FOMC statements and minutes, one row per document. text keeps the "
+    "paragraphs of running text, without lists of names, votes or footnotes. "
+    f"Leaves out statements without a rate decision: {WITHOUT_DECISION}.",
+)
+@dp.expect_all_or_fail(
+    {
+        "has_document_id": "document_id IS NOT NULL",
+        "known_document_type": "document_type IN ('statement', 'minutes')",
+        "released_after_meeting": "release_date >= meeting_date",
+    }
+)
+# An empty text means the Fed's page layout changed; Dagster checks it first.
+@dp.expect("has_text", "text <> ''")
+def stg_fomc__documents() -> DataFrame:
+    return clean_documents(_raw("fomc.raw_documents"), STATEMENTS_WITHOUT_DECISION)
+
+
+@dp.materialized_view(
+    name=f"{SILVER}.int_fomc__sentences",
+    comment="Sentences of FOMC statements and minutes, with the matches of the "
+    "word rules, a score from -1 (dovish) to 1 (hawkish) and its label.",
+)
+def int_fomc__sentences() -> DataFrame:
+    documents = SparkSession.active().read.table(f"{SILVER}.stg_fomc__documents")
+    return score_sentences(split_sentences(documents))
