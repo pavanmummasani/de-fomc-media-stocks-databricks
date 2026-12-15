@@ -14,8 +14,8 @@ from de_fomc_media_stocks_databricks.securities import HISTORY_START, SECURITIES
 from de_fomc_media_stocks_databricks.transforms import (
     daily_prices,
     date_dimension,
+    event_windows,
     fomc_decision_dimension,
-    fomc_event_windows,
     rate_regime_returns,
     security_dimension,
 )
@@ -50,8 +50,10 @@ def _windows(
     dates = date_dimension(silver)
     securities = security_dimension(spark, SECURITIES)
     decisions = [FomcDecision(day, 0.0, 0.25) for day in decision_days]
-    rows = fomc_event_windows(
+    rows = event_windows(
         fomc_decision_dimension(spark, decisions, 0.25, dates),
+        "decision_date",
+        "decision_day",
         securities,
         dates,
         daily_prices(silver, securities, dates),

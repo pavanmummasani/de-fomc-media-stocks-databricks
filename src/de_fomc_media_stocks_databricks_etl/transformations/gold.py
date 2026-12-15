@@ -16,8 +16,9 @@ from de_fomc_media_stocks_databricks.transforms import (
     daily_prices,
     daily_rates,
     date_dimension,
+    event_windows,
     fomc_decision_dimension,
-    fomc_event_windows,
+    fomc_sentiment,
     rate_regime_returns,
     rate_sensitivity,
     security_dimension,
@@ -103,8 +104,44 @@ def dim_fomc_decision() -> DataFrame:
 )
 @dp.expect("decision_day_has_return", "return_decision_day IS NOT NULL")
 def fct_fomc_event_window() -> DataFrame:
-    return fomc_event_windows(
+    return event_windows(
         _table("dim_fomc_decision"),
+        "decision_date",
+        "decision_day",
+        _table("dim_security"),
+        _table("dim_date"),
+        _table("fct_daily_price"),
+    )
+
+
+@dp.materialized_view(
+    comment="Tone of FOMC statements and minutes, one row per document: (hawkish - "
+    "dovish sentences) / all sentences, from -1 (dovish) to 1 (hawkish), from word "
+    "rules. event_date is the first trading day on or after release_date."
+)
+# Warns after each meeting until fomc.py has the new decision.
+@dp.expect("meeting_has_decision", "action IS NOT NULL")
+def fct_fomc_sentiment() -> DataFrame:
+    return fomc_sentiment(
+        _silver("stg_fomc__documents"),
+        _silver("int_fomc__sentences"),
+        _table("dim_fomc_decision"),
+        _table("dim_date"),
+    )
+
+
+@dp.materialized_view(
+    comment="Total returns around each FOMC statement and minutes, one row per "
+    f"security and document: the {EVENT_WINDOW_DAYS} trading days before, the "
+    f"release day, and the {EVENT_WINDOW_DAYS} after. Join fct_fomc_sentiment on "
+    "document_id. A return is null when any of its days is missing."
+)
+@dp.expect("release_day_has_return", "return_release_day IS NOT NULL")
+def fct_fomc_document_window() -> DataFrame:
+    return event_windows(
+        _table("fct_fomc_sentiment"),
+        "document_id",
+        "release_day",
         _table("dim_security"),
         _table("dim_date"),
         _table("fct_daily_price"),

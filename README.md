@@ -3,19 +3,22 @@
 [![CI](https://github.com/pavanmummasani/de-fomc-media-stocks-databricks/actions/workflows/ci.yml/badge.svg)](https://github.com/pavanmummasani/de-fomc-media-stocks-databricks/actions/workflows/ci.yml)
 
 How did entertainment stocks perform around Federal Reserve rate decisions
-from 2020 to today? This repo turns raw prices and interest rates into clean
-tables for that question, with a Lakeflow pipeline on Databricks serverless
-compute.
+from 2020 to today, and does the tone of the Fed's texts matter too? This repo
+turns raw prices, interest rates and FOMC texts into clean tables for that
+question, with a Lakeflow pipeline on Databricks serverless compute.
 
 ```mermaid
 flowchart LR
     subgraph Raw [Raw, loaded by de-fomc-media-stocks-dagster]
         tiingo[(dev_raw_tiingo.daily_prices)]
         fred[(dev_raw_fred.observations)]
+        fomc[(dev_raw_fomc.documents)]
     end
     subgraph Silver
         tiingo --> stg_tiingo__prices
         fred --> stg_fred__rates
+        fomc --> stg_fomc__documents
+        stg_fomc__documents --> int_fomc__sentences
     end
     subgraph Gold
         stg_tiingo__prices --> dim_date
@@ -36,17 +39,27 @@ flowchart LR
         stg_fred__rates --> fct_rate_sensitivity
         dim_date --> fct_rate_sensitivity
         fct_daily_price --> fct_rate_sensitivity
+        stg_fomc__documents --> fct_fomc_sentiment
+        int_fomc__sentences --> fct_fomc_sentiment
+        dim_fomc_decision --> fct_fomc_sentiment
+        dim_date --> fct_fomc_sentiment
+        fct_fomc_sentiment --> fct_fomc_document_window
+        dim_security --> fct_fomc_document_window
+        dim_date --> fct_fomc_document_window
+        fct_daily_price --> fct_fomc_document_window
     end
 ```
 
-Each layer has its own schema: `fomc_media_stocks_silver` for the `stg_` tables
-and `fomc_media_stocks_gold` for the rest. A dev deploy adds `dev_<user>_` in
-front.
+Each layer has its own schema: `fomc_media_stocks_silver` for the `stg_` and
+`int_` tables and `fomc_media_stocks_gold` for the rest. A dev deploy adds
+`dev_<user>_` in front.
 
 | Table | One row per | Notes |
 | ----- | ----------- | ----- |
 | `stg_tiingo__prices` | ticker and trading day | Prices as traded, not adjusted |
 | `stg_fred__rates` | series and day | Empty FRED rows (holidays) removed |
+| `stg_fomc__documents` | statement or minutes | Running text only: no lists of names, votes or footnotes |
+| `int_fomc__sentences` | sentence | Hawkish, dovish or neutral, from word rules |
 | `dim_security` | security and symbol | Symbol history, such as PSKY to SKYD |
 | `dim_date` | calendar day | Flag for trading days, and the trading day before |
 | `fct_daily_price` | security and trading day | `daily_return` includes splits and dividends |
@@ -55,6 +68,8 @@ front.
 | `fct_fomc_event_window` | security and decision | Returns for the 5 trading days before, the decision day, and the 5 after |
 | `fct_returns_by_rate_regime` | security and phase | Returns while the Fed was raising, holding or cutting rates |
 | `fct_rate_sensitivity` | security and trading day | Correlation and beta to the 10-year Treasury rate over 120 trading days |
+| `fct_fomc_sentiment` | statement or minutes | `tone` from -1 (dovish) to 1 (hawkish), with the meeting's decision |
+| `fct_fomc_document_window` | security and document | Returns for the 5 trading days before, the release day, and the 5 after |
 
 The tables are materialized views, so a correction in the raw data reaches
 gold on the next run. These problems fail the run, and the tables that depend
@@ -79,7 +94,11 @@ These problems only give a warning in the pipeline:
 - a high price below the low price; the row is kept as it is
 - prices that reach the next FOMC decision date: add the new decision to
   `fomc.py` and move `NEXT_DECISION_DATE`
-- a security without a return on a decision day, or with a missing day in a phase
+- a security without a return on a decision day or release day, or with a
+  missing day in a phase
+- an FOMC document without text after cleaning, which can mean that the Fed's
+  page layout changed
+- a statement or minutes of a meeting that `fomc.py` does not have yet
 
 The last two tables show what happened at the same time, not what the Fed caused.
 Some phases are only a few days long, so check `trading_days` before you compare
@@ -118,6 +137,27 @@ JOIN dim_security AS s ON w.security_id = s.security_id AND s.is_current
 GROUP BY s.company, d.action
 ```
 
+`tone` is (hawkish - dovish sentences) / all sentences, as in Shah et al.
+2023 ("Trillion Dollar Words"). Join `fct_fomc_document_window` to
+`fct_fomc_sentiment` on `document_id` to compare tone with the moves on the
+release day. Minutes come out three weeks after the meeting, so their release
+day has news of its own:
+
+```sql
+SELECT t.document_type, s.company,
+       corr(t.tone, w.return_release_day_minus_spy) AS tone_vs_move,
+       count(w.return_release_day) AS documents
+FROM fct_fomc_document_window AS w
+JOIN fct_fomc_sentiment AS t ON w.document_id = t.document_id
+JOIN dim_security AS s ON w.security_id = s.security_id AND s.is_current
+GROUP BY t.document_type, s.company
+```
+
+`uv run poe test-integration` measures the word rules on 496 sentences that
+researchers labelled by hand: 305 right (61%), macro F1 0.58. Always answering
+neutral would give 0.22. The labelled data (CC BY-NC 4.0) is downloaded for
+each run and never stored in this repo.
+
 Know these limits when you use the tables:
 
 - Monthly values (`fed_funds_monthly`, `cpi`, `cpi_yoy`) are stored under
@@ -142,6 +182,13 @@ Know these limits when you use the tables:
 - The windows of March 3 and March 15, 2020 share two trading days.
 - The table shows what prices did around a decision, not what the decision
   caused. Earnings and other news fall in the same days.
+- Word rules miss meaning that a reader sees: 4 in 10 labelled sentences get
+  the wrong label. Use `tone` to compare documents, not single sentences.
+- Minutes also describe the staff's view of the economy, which the rules count
+  as the Committee's tone. Headings that run into the next sentence stay in it.
+- The tone tables leave out the statement of March 23, 2020, which had no rate
+  decision (`STATEMENTS_WITHOUT_DECISION` in `fomc.py`). A statement and its decision share one window, so their rows
+  in the two window tables are the same.
 
 ## Setup
 
@@ -195,7 +242,7 @@ databricks bundle run de_fomc_media_stocks_databricks_job
 
 Dagster must have loaded the raw tables first. After each load it also starts
 the job, so run it by hand only after a change here. Dagster finds the job by its
-name, `fomc_media_stocks_transform_prices_and_rates`: after a rename, change
+name, `fomc_media_stocks_transform_prices_rates_and_tone`: after a rename, change
 `databricks_job_name` in that repo too. Only `dev` is in use: `prod` reads
 `prod_raw_*` tables, which do not exist yet.
 
@@ -234,6 +281,7 @@ resources/
 src/de_fomc_media_stocks_databricks/
   securities.py      reference data: securities and their symbols
   fomc.py            reference data: FOMC decisions and target ranges
+  tone.py            word rules for tone, and the text functions that use them
   transforms.py      pure DataFrame functions with the logic
 src/de_fomc_media_stocks_databricks_etl/transformations/
   silver.py, gold.py pipeline tables (thin wrappers over transforms.py)

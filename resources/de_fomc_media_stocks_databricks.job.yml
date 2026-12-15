@@ -4,7 +4,7 @@
 resources:
   jobs:
     de_fomc_media_stocks_databricks_job:
-      name: fomc_media_stocks_transform_prices_and_rates
+      name: fomc_media_stocks_transform_prices_rates_and_tone
       tasks:
         - task_key: build_silver_and_gold
           pipeline_task:
